@@ -1,9 +1,13 @@
 import ahocorasick
 import re
+import csv
 import sqlite3
 import polars as pl
 import unicodedata
+import random
+import requests
 from pathlib import Path
+from collections import Counter
 
 from datetime import datetime
 
@@ -60,7 +64,12 @@ def fill_autor_klassifikation(db_path=DB_PATH, batchsize=10000):
                 author_names = [
                     a.strip() for a in (authors_raw or "").split(";") if a.strip()
                 ]
-                affiliation_texts = (affiliations_raw or "").split(" | ")
+                affiliation_texts = (
+                    affiliations_raw.split(" | ")
+                    if affiliations_raw and affiliations_raw.strip()
+                    else[]
+                )
+
                 total = len(author_names)
 
                 if total != len(affiliation_texts):
@@ -220,7 +229,10 @@ def classify_stufe_1(db_path=DB_PATH, batchsize=10000):
                         best_match, best_len = (name, typ, sub, quelle), len(name)
 
                 if best_match:
-                    if first_match(UNI_KLINIK_PHRASE.sub(" ", aff), FORSCHUNG_MUSTER):
+                    aff_forschung = UNIVERSITY_NON_ORG.sub(
+                        " ", UNI_KLINIK_PHRASE.sub(" ", aff)
+                    )
+                    if first_match(aff_forschung, FORSCHUNG_MUSTER):
                         gefundene_typen.add("Forschung")
                     if KLINIK_KONTEXT.search(aff):
                         gefundene_typen.add("Klinik")
@@ -441,17 +453,27 @@ FORSCHUNG_MUSTER = [
 
 UNI_KLINIK_PHRASE = re.compile(
     r"(?<!\w)University Hospitals?(?!\w)|"
-    r"(?<!\w)University Medical Cent(?:er|re)(?!\w)|"
+    r"(?<!\w)University Medical Cent(?:er|re)s?(?!\w)|"
     r"Universitäts(?:klinikum|medizin)",
     re.IGNORECASE,
 )
 
 KLINIK_KONTEXT = re.compile(
     r"(?<!\w)(?:Hospitals?|Clinics?|Klinik|Klinikum|Krankenhaus|"
-    r"Medical Cent(?:er|re)|(?:Complejo|Complexo)"
+    r"Medical Cent(?:er|re)s?|(?:Complejo|Complexo)"
     r"(?:\s+Asistencial)?\s+Hospitalari[oa])(?!\w)|"
     r"Universitäts(?:klinikum|medizin)|"
     r"(?<!\w)(?:Ospedale|Policlinico)(?!\w)",
+    re.IGNORECASE,
+)
+
+UNIVERSITY_NON_ORG = re.compile(
+    r"(?<!\w)University\s+(?:Press|Ave(?:nue)?\.?|Street|Blvd\.?|Boulevard)(?!\w)",
+    re.IGNORECASE,
+)
+
+UNIVERSITY_PRESS = re.compile(
+    r"(?<!\w)University\s+Press(?!\w)",
     re.IGNORECASE,
 )
 
@@ -460,6 +482,57 @@ PRAXIS_KONTEXT = re.compile(
     r"Gemeinschaftspraxis|Private Practice)(?!\w)",
     re.IGNORECASE,
 )
+
+# Pilot: zehn Forschungsinstitute von der offiziellen CAS-Liste.
+# Quelle: https://english.cas.cn/about-cas/affiliations/
+CAS_OFFICIAL_INSTITUTES = (
+    "Institute of Physics",
+    "Research Center for Eco-Environmental Sciences",
+    "Institute of Chemistry",
+    "Institute of Microbiology",
+    "Shanghai Institute of Materia Medica",
+    "Shenzhen Institute of Advanced Technology",
+    "Dalian Institute of Chemical Physics",
+    "Institute of Automation",
+    "Institute of Oceanology",
+    "Institute of Applied Ecology",
+    "Fujian Institute of Research on the Structure of Matter",
+    "Changchun Institute of Applied Chemistry",
+    "Kunming Institute of Botany",
+    "Institute of Genetics and Developmental Biology",
+    "Institute of Hydrobiology",
+    "Institute of Zoology",
+    "Tianjin Institute of Industrial Biotechnology",
+    "Hefei Institutes of Physical Science",
+    "Chengdu Institute of Biology",
+    "Northeast Institute of Geography and Agroecology",
+)
+
+CAS_INSTITUTE_PATTERNS = {
+    name: re.compile(
+        r"(?:^|[,.;]\s+)"
+        + re.escape(name)
+        + r"(?:,\s*|\s+)Chinese Academy of Sciences(?!\w)",
+        re.IGNORECASE,
+    )
+    for name in CAS_OFFICIAL_INSTITUTES
+}
+
+# Mögliche zweite Affiliation: vorsichtshalber nicht direkt zuordnen.
+CAS_MULTI_AFFILIATION = re.compile(
+    r"\s+&\s+|;\s+(?=[A-ZÄÖÜ])|\s*\|\s*"
+)
+
+# Hinweise auf eine andere oder gemischte Organisationsart.
+CAS_OTHER_CONTEXT = re.compile(
+    r"(?<!\w)(?:gmbh|inc\.?|ltd\.?|llc|corp\.?|corporation|co\.|s\.a\.|"
+    r"hospital|hospitals|clinic|clinics|medical center|medical centre|"
+    r"h[oô]pital|klinikum|irccs|ministry|government|agency|"
+    r"department of health|national health commission|"
+    r"press|publishing|publisher)(?!\w)",
+    re.IGNORECASE,
+)
+
 
 def klinik_konflikt_bei_praxis(aff):
     ohne_adresse = re.sub(
@@ -481,6 +554,7 @@ def klinik_konflikt_bei_praxis(aff):
 def forschung_kandidat(aff):
     # „University Hospital“ ist als Ganzes ein Klinikhinweis.
     ohne_uniklinik = UNI_KLINIK_PHRASE.sub(" ", aff)
+    ohne_uniklinik = UNIVERSITY_NON_ORG.sub(" ", ohne_uniklinik)
     treffer = first_match(ohne_uniklinik, FORSCHUNG_MUSTER)
     if not treffer:
         return None
@@ -488,6 +562,8 @@ def forschung_kandidat(aff):
     konflikte = []
     if KLINIK_KONTEXT.search(aff):
         konflikte.append("Klinik")
+    if UNIVERSITY_PRESS.search(aff):
+        konflikte.append("Verlag")
     if MVZ_KONTEXT.search(aff):
         konflikte.append("MVZ")
     if PRAXIS_KONTEXT.search(aff):
@@ -677,7 +753,7 @@ def fill_kategorie_quarantaene(db_path=DB_PATH):
                 END,
                     ak.trust_ranking, ak.match_methode, ak.match_treffer, ?
                 FROM autor_klassifikation AS ak
-                WHERE ak.trust_ranking < 3
+                WHERE ak.trust_ranking IN (1, 2) AND ak.pruefung_notwendig = 1
                 ON CONFLICT(autor_klassifikation_id) DO UPDATE SET
                     kategorie_vermutung = excluded.kategorie_vermutung,
                     trust_ranking = excluded.trust_ranking,
@@ -695,11 +771,580 @@ def fill_kategorie_quarantaene(db_path=DB_PATH):
                       SELECT 1
                       FROM autor_klassifikation AS ak
                       WHERE ak.id = "kategorie_quarantäne".autor_klassifikation_id
-                        AND ak.trust_ranking < 3
+                        AND ak.trust_ranking IN (1, 2)
+                        AND ak.pruefung_notwendig = 1
                   )
             """)
     finally:
         con.close()
+
+def _cas_official_institute(raw):
+    if (
+        not raw
+        or CAS_MULTI_AFFILIATION.search(raw)
+        or CAS_OTHER_CONTEXT.search(raw)
+    ):
+        return None
+
+    hits = [
+        name
+        for name, pattern in CAS_INSTITUTE_PATTERNS.items()
+        if pattern.search(raw)
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
+def classify_cas_pilot(db_path=DB_PATH, batchsize=10000, dry_run=True):
+    """Prüft bestehende CAS-Quarantänefälle; schreibt nur bei dry_run=False."""
+    if batchsize < 1:
+        raise ValueError("batchsize muss mindestens 1 sein")
+
+    con = (
+        sqlite3.connect(
+            f"file:{Path(db_path).resolve()}?mode=ro&immutable=1",
+            uri=True,
+        )
+        if dry_run
+        else sqlite3.connect(db_path)
+    )
+    if dry_run:
+        con.execute("PRAGMA query_only=ON")
+
+    checked = 0
+    candidates = 0
+    applied = 0
+    skipped_mismatch = 0
+    per_institute = Counter()
+    sample = []
+    rng = random.Random(20261103)
+
+    try:
+        last_id = 0
+        while True:
+            rows = con.execute(
+                """
+                SELECT ak.id, ak.affiliation_raw, a.authors, a.affiliations
+                FROM autor_klassifikation AS ak
+                JOIN artikel AS a ON a.pmid = ak.pmid
+                JOIN "kategorie_quarantäne" AS q
+                  ON q.autor_klassifikation_id = ak.id
+                WHERE ak.id > ?
+                  AND ak.trust_ranking = 1
+                  AND ak.match_methode = 'forschung_muster'
+                  AND ak.match_treffer = 'Academy of Sciences'
+                  AND q."geprüft_am" IS NULL
+                ORDER BY ak.id
+                LIMIT ?
+                """,
+                (last_id, batchsize),
+            ).fetchall()
+
+            if not rows:
+                break
+
+            last_id = rows[-1][0]
+            checked += len(rows)
+            updates = []
+
+            for author_id, raw, authors_raw, affiliations_raw in rows:
+                institute = _cas_official_institute(raw)
+                if institute is None:
+                    continue
+
+                author_count = sum(
+                    bool(part.strip()) for part in (authors_raw or "").split(";")
+                )
+                affiliation_count = (
+                    len(affiliations_raw.split(" | "))
+                    if affiliations_raw and affiliations_raw.strip()
+                    else 0
+                )
+                if author_count != affiliation_count:
+                    skipped_mismatch += 1
+                    continue
+
+                candidates += 1
+                per_institute[institute] += 1
+
+                item = (author_id, institute, raw)
+                if len(sample) < 20:
+                    sample.append(item)
+                else:
+                    j = rng.randrange(candidates)
+                    if j < 20:
+                        sample[j] = item
+
+                updates.append(
+                    (
+                        "Forschung",
+                        3,
+                        0,
+                        "cas_official_institute",
+                        institute + " | Chinese Academy of Sciences",
+                        datetime.now().isoformat(),
+                        author_id,
+                    )
+                )
+
+            if updates and not dry_run:
+                with con:
+                    write_cur = con.executemany(
+                        """
+                        UPDATE autor_klassifikation
+                        SET kategorie = ?,
+                            trust_ranking = ?,
+                            pruefung_notwendig = ?,
+                            match_methode = ?,
+                            match_treffer = ?,
+                            klassifiziert_am = ?
+                        WHERE id = ?
+                          AND trust_ranking = 1
+                          AND match_methode = 'forschung_muster'
+                        """,
+                        updates,
+                    )
+                    applied += write_cur.rowcount
+
+                    con.executemany(
+                        """
+                        DELETE FROM "kategorie_quarantäne"
+                        WHERE autor_klassifikation_id = ?
+                          AND "geprüft_am" IS NULL
+                          AND EXISTS (
+                              SELECT 1
+                              FROM autor_klassifikation AS ak
+                              WHERE ak.id =
+                                  "kategorie_quarantäne".autor_klassifikation_id
+                                AND ak.trust_ranking = 3
+                                AND ak.match_methode = 'cas_official_institute'
+                          )
+                        """,
+                        [(row[-1],) for row in updates],
+                    )
+
+        print(f"{checked:,} bestehende Quarantänezeilen geprüft")
+        print(f"{candidates:,} Kandidaten; {applied:,} Zeilen geschrieben")
+        print(f"{skipped_mismatch:,} wegen ungleicher Listenlängen ausgeschlossen")
+
+        for name, count in per_institute.most_common():
+            print(f"  {name}: {count:,}")
+
+        for author_id, institute, raw in sample:
+            print(
+                f"  Stichprobe ID {author_id}: "
+                f"{institute} | {raw[:220]}"
+            )
+
+        return candidates if dry_run else applied
+    finally:
+        con.close()
+
+def ror_projektart(ror_typen):
+    if isinstance(ror_typen, str):
+        ror_typen = [teil.strip() for teil in ror_typen.split(",")]
+
+    # „funder“ ist ein Zusatztyp und bestimmt unsere Kategorie nicht allein.
+    typen = set(ror_typen or []) - {"funder"}
+
+    if typen == {"education"}:
+        return "Forschung"
+    if typen == {"healthcare"}:
+        return "Klinik"
+    if typen == {"company"}:
+        return "Industrie"
+
+    return None
+
+def ror_ids_zusammenfassen(treffer):
+    """Fasst gleiche ROR-IDs zusammen und bewahrt die Herkunft jedes Treffers."""
+    organisationen = {}
+    ids_pro_nennung = {}
+    offene_nennungen = []
+    typenkonflikte = set()
+
+    for eintrag in treffer:
+        nr = eintrag.get("nennung_nr", eintrag.get("teil_nr"))
+        if nr is None:
+            raise ValueError("Jeder ROR-Treffer braucht eine Nennungsnummer")
+        nr = str(nr)
+
+        ror_id = (eintrag.get("ror_id") or "").strip()
+        if not ror_id:
+            offene_nennungen.append({
+                "nr": nr,
+                "grund": (
+                    eintrag.get("pruefhinweis")
+                    or ("anfragefehler" if eintrag.get("fehler")
+        else "kein_eindeutiger_ror_treffer")
+),
+            })
+            continue
+        ids_pro_nennung.setdefault(nr, set()).add(ror_id)
+
+        ror_typen = eintrag.get("ror_typen") or []
+        if isinstance(ror_typen, str):
+            ror_typen = ror_typen.split(",")
+        ror_typen = [typ.strip().lower() for typ in ror_typen if typ.strip()]
+
+        projektart = ror_projektart(ror_typen)
+        geprueft = eintrag.get("identitaet_geprueft") is True
+        nachweis = {
+            "nr": nr,
+            "anfrage": eintrag.get("anfrage") or "",
+            "pruefhinweis": eintrag.get("pruefhinweis") or "",
+            "matching_type": eintrag.get("matching_type") or "",
+            "substring": eintrag.get("ror_substring") or "",
+        }
+
+        if ror_id not in organisationen:
+            organisationen[ror_id] = {
+                "ror_id": ror_id,
+                "ror_name": eintrag.get("ror_name") or "",
+                "ror_typen": ror_typen,
+                "projektart": projektart,
+                "identitaet_geprueft": geprueft,
+                "nachweise": [nachweis],
+            }
+        else:
+            vorhanden = organisationen[ror_id]
+            if set(vorhanden["ror_typen"]) != set(ror_typen):
+                typenkonflikte.add(ror_id)
+            vorhanden["identitaet_geprueft"] &= geprueft
+            vorhanden["nachweise"].append(nachweis)
+
+    mehrdeutige_nennungen = sorted(
+        nr for nr, ids in ids_pro_nennung.items() if len(ids) > 1
+    )
+
+    institutionen = [organisationen[ror_id] for ror_id in sorted(organisationen)]
+    nachpruefung = (
+        not institutionen
+        or bool(offene_nennungen)
+        or bool(typenkonflikte)
+        or bool(mehrdeutige_nennungen)
+        or any(
+            not eintrag["identitaet_geprueft"]
+            or eintrag["projektart"] is None
+            for eintrag in institutionen
+        )
+    )
+
+    if nachpruefung:
+        kategorie = "ROR-Nachprüfung"
+
+    else:
+        arten = {eintrag["projektart"] for eintrag in institutionen}
+        kategorie = next(iter(arten)) if len(arten) == 1 else "Gemischt"
+
+    return {
+        "ror_ids": sorted(organisationen),
+        "ror_zuordnung": {
+            "version": 1,
+            "institutionen": institutionen,
+            "offene_nennungen": offene_nennungen,
+            "typenkonflikte": sorted(typenkonflikte),
+            "mehrdeutige_nennungen": mehrdeutige_nennungen,
+        },
+        "kategorie": kategorie,
+        "pruefung_notwendig": nachpruefung,
+    }
+
+ROR_TRENNER = re.compile(
+    r"(?<=\.)\s+&\s+(?=[A-ZÄÖÜ])"
+    r"|;\s+(?!(?i:Electronic address|Email|E-mail|Tel|Address)\b)"
+    r"(?=[A-ZÄÖÜ])"
+)
+
+ROR_EINRICHTUNG = re.compile(
+    r"\b(?:university|universit\w*|universidad|universidade|"
+    r"hospital|h[oô]pital|clinic|medical cent(?:er|re)|"
+    r"research institute|institute of|academy of sciences|"
+    r"INSERM|CONICET|CHU)\b",
+    re.IGNORECASE,
+)
+
+def ror_hat_einrichtung(text):
+    ohne_adresswort = UNIVERSITY_NON_ORG.sub(" ", text)
+    return bool(ROR_EINRICHTUNG.search(ohne_adresswort))
+
+ROR_UNIVERSITAET = re.compile(
+    r"\b(?:university|universit\w*|universidad|universidade|"
+    r"hochschule|medical school)\b",
+    re.IGNORECASE,
+)
+ROR_AND_AMP = re.compile(r"\s+(?:and|&)\s+", re.IGNORECASE)
+
+
+def ror_mehrfachverdacht(raw):
+    """Günstige Vorsortierung; liefert nachvollziehbare Flag-Gründe."""
+    raw = raw or ""
+    gruende = []
+
+    if ROR_TRENNER.search(raw):
+        gruende.append("klarer_trenner")
+    if UNIVERSITY_PRESS.search(raw):
+        gruende.append("verlag_kontext")
+    if KLINIK_KONTEXT.search(raw) and ROR_UNIVERSITAET.search(raw):
+        gruende.append("klinik_und_universitaet")
+
+    abschnitte = [teil.strip() for teil in raw.split(",") if teil.strip()]
+    if sum(ror_hat_einrichtung(teil) for teil in abschnitte) >= 2:
+        gruende.append("mehrere_einrichtungsabschnitte")
+
+    for abschnitt in abschnitte:
+        haelften = ROR_AND_AMP.split(abschnitt)
+        if len(haelften) == 2 and all(
+            ror_hat_einrichtung(haelfte) for haelfte in haelften
+        ):
+            gruende.append("zwei_namen_mit_and_oder_amp")
+            break
+
+    return gruende
+
+def ror_nennungen(raw):
+    """Erzeugt getrennt nummerierte ROR-Anfragen; trifft noch keine Zuordnung."""
+    ergebnis = []
+    teile = [
+        teil.strip()
+        for teil in ROR_TRENNER.split(raw or "")
+        if teil.strip()
+    ]
+
+    for teil_nr, teil in enumerate(teile, start=1):
+        kandidaten = []
+
+        for abschnitt in KONTAKT_ADRESSEN.sub(" ", teil).split(","):
+            abschnitt = abschnitt.strip()
+            if not abschnitt:
+                continue
+
+            haelften = re.split(
+                r"\s+and\s+", abschnitt, flags=re.IGNORECASE
+            )
+            if len(haelften) == 2 and all(
+                ror_hat_einrichtung(haelfte) for haelfte in haelften
+            ):
+                kandidaten.extend(
+                    haelfte.strip() for haelfte in haelften
+                )
+            elif ror_hat_einrichtung(abschnitt):
+                kandidaten.append(abschnitt)
+
+        if not kandidaten:
+            ergebnis.append({
+                "nennung_nr": f"{teil_nr}.1",
+                "anfrage": "",
+                "pruefhinweis": "kein_einrichtungsname_erkannt",
+            })
+            continue
+
+        for kandidat_nr, kandidat in enumerate(kandidaten, start=1):
+            hinweis = ""
+            if re.search(r"[/;]|\.\s+\S", kandidat):
+                hinweis = "unsauberer_kandidat"
+            elif UNIVERSITY_PRESS.search(teil):
+                hinweis = "verlag_im_selben_teil"
+            ergebnis.append({
+                "nennung_nr": f"{teil_nr}.{kandidat_nr}",
+                "anfrage": kandidat,
+                "pruefhinweis": hinweis,
+            })
+
+    return ergebnis
+
+def ror_anzeigename(organisation):
+    namen = organisation.get("names") or []
+    for name in namen:
+        if "ror_display" in (name.get("types") or []):
+            return name.get("value") or ""
+    return namen[0].get("value", "") if namen else ""
+
+
+def ror_autoren_anfrage(
+    session, text,
+    api_url="https://api.ror.org/v2/organizations",
+):
+    antwort = session.get(
+        api_url,
+        params={"affiliation": text, "single_search": ""},
+        timeout=(5, 30),
+    )
+    antwort.raise_for_status()
+
+    gewaehlt = [
+        item for item in (antwort.json().get("items") or [])
+        if item.get("chosen") is True
+    ]
+    ergebnis = {
+        "chosen_anzahl": len(gewaehlt),
+        "ror_id": "",
+        "ror_name": "",
+        "ror_typen": [],
+        "ror_status": "",
+        "matching_type": "",
+        "ror_substring": "",
+        "fehler": "",
+    }
+
+    if len(gewaehlt) == 1:
+        item = gewaehlt[0]
+        organisation = item.get("organization") or {}
+        ergebnis.update({
+            "ror_id": organisation.get("id") or "",
+            "ror_name": ror_anzeigename(organisation),
+            "ror_typen": organisation.get("types") or [],
+            "ror_status": organisation.get("status") or "",
+            "matching_type": item.get("matching_type") or "",
+            "ror_substring": item.get("substring") or "",
+        })
+
+    return ergebnis
+
+
+def ror_antworten_fuer_autor(
+    raw, session, cache=None,
+    api_url="https://api.ror.org/v2/organizations",
+    nennungen=None,
+):
+    if cache is None:
+        cache = {}
+
+    if nennungen is None:
+        nennungen = ror_nennungen(raw)
+
+    treffer = []
+    for nennung in nennungen:
+        anfrage = nennung["anfrage"]
+
+        if not anfrage or nennung["pruefhinweis"] == "unsauberer_kandidat":
+            antwort = {"ror_id": "", "fehler": ""}
+        else:
+            schluessel = (api_url, anfrage.casefold())
+            if schluessel in cache:
+                antwort = cache[schluessel]
+            else:
+                try:
+                    antwort = ror_autoren_anfrage(session, anfrage, api_url)
+                except (requests.RequestException, ValueError, TypeError) as exc:
+                    antwort = {"ror_id": "", "fehler": str(exc)}
+                else:
+                    cache[schluessel] = antwort
+
+        treffer.append({
+            **nennung,
+            **antwort,
+            "identitaet_geprueft": False,
+        })
+
+    return treffer, ror_ids_zusammenfassen(treffer)
+
+def export_ror_parsing_2(api_url="https://api.ror.org/v2/organizations"):
+    ordner = Path(__file__).resolve().parent
+    quelle = ordner / "ror_autoren_pilot.csv"
+    ausgabe = ordner / "ror_parsing_2.csv"
+    unfertig = ordner / "ror_parsing_2.csv.part"
+
+    if ausgabe.exists() or unfertig.exists():
+        raise FileExistsError("ror_parsing_2.csv oder .part existiert bereits")
+
+    with quelle.open(encoding="utf-8-sig", newline="") as datei:
+        piloten = list(csv.DictReader(datei, delimiter=";"))
+    if len(piloten) != 120:
+        raise ValueError(f"Erwartet: 120 Pilotfälle; gefunden: {len(piloten)}")
+
+    spalten = [
+        "pilot_nr", "autor_id", "bisherige_methode", "affiliation_raw",
+        "verarbeitungsweg", "flag_gruende", "nennung_nr", "anfrage",
+        "pruefhinweis", "baseline_chosen", "baseline_ror_id",
+        "baseline_ror_name", "chosen_anzahl", "ror_id", "ror_name",
+        "ror_typen", "ror_status", "matching_type", "ror_substring",
+        "ror_projektart_vorschlag", "fehler", "ror_ids_im_fall",
+    ]
+
+    cache = {}
+    einfache_faelle = 0
+    markierte_faelle = 0
+    nennungen_gesamt = 0
+    anfragefehler = 0
+
+    with requests.Session() as session, unfertig.open(
+        "x", encoding="utf-8-sig", newline=""
+    ) as datei:
+        writer = csv.DictWriter(datei, fieldnames=spalten, delimiter=";")
+        writer.writeheader()
+
+        for nummer, alt in enumerate(piloten, start=1):
+            raw = alt["affiliation_raw"]
+            gruende = ror_mehrfachverdacht(raw)
+
+            if gruende:
+                weg = "mehrfachverdacht"
+                markierte_faelle += 1
+                nennungen = ror_nennungen(raw)
+            else:
+                weg = "einfach"
+                einfache_faelle += 1
+                anfrage = " ".join(
+                    KONTAKT_ADRESSEN.sub(" ", raw).split()
+                )
+                nennungen = [{
+                    "nennung_nr": "1.1",
+                    "anfrage": anfrage,
+                    "pruefhinweis": "" if anfrage else "leere_affiliation",
+                }]
+
+            treffer, zusammenfassung = ror_antworten_fuer_autor(
+                raw, session, cache=cache, api_url=api_url,
+                nennungen=nennungen,
+            )
+            nennungen_gesamt += len(treffer)
+            anfragefehler += sum(bool(t.get("fehler")) for t in treffer)
+
+            for eintrag in treffer:
+                writer.writerow({
+                    "pilot_nr": nummer,
+                    "autor_id": alt["autor_id"],
+                    "bisherige_methode": alt["bisherige_methode"],
+                    "affiliation_raw": raw,
+                    "verarbeitungsweg": weg,
+                    "flag_gruende": " | ".join(gruende),
+                    "nennung_nr": eintrag["nennung_nr"],
+                    "anfrage": eintrag["anfrage"],
+                    "pruefhinweis": eintrag["pruefhinweis"],
+                    "baseline_chosen": alt["chosen_anzahl"],
+                    "baseline_ror_id": alt["ror_id"],
+                    "baseline_ror_name": alt["ror_name"],
+                    "chosen_anzahl": eintrag.get("chosen_anzahl", ""),
+                    "ror_id": eintrag.get("ror_id", ""),
+                    "ror_name": eintrag.get("ror_name", ""),
+                    "ror_typen": ", ".join(
+                        eintrag.get("ror_typen") or []
+                    ),
+                    "ror_status": eintrag.get("ror_status", ""),
+                    "matching_type": eintrag.get("matching_type", ""),
+                    "ror_substring": eintrag.get("ror_substring", ""),
+                    "ror_projektart_vorschlag": (
+                        ror_projektart(eintrag.get("ror_typen")) or ""
+                    ),
+                    "fehler": eintrag.get("fehler", ""),
+                    "ror_ids_im_fall": " | ".join(
+                        zusammenfassung["ror_ids"]
+                    ),
+                })
+
+            datei.flush()
+            if nummer % 10 == 0:
+                print(f"{nummer}/120 Pilotfälle verarbeitet", flush=True)
+
+    unfertig.rename(ausgabe)
+    print(
+        f"Fertig: {einfache_faelle} einfache Fälle, "
+        f"{markierte_faelle} markierte Fälle, "
+        f"{nennungen_gesamt} Nennungen, "
+        f"{anfragefehler} Anfragefehler."
+    )
+    print(ausgabe)
+
 if __name__ == "__main__":
     fill_autor_klassifikation()
     classify_stufe_1()
@@ -717,3 +1362,4 @@ if __name__ == "__main__":
 if __name__ == "__main__":
     classify_stufe_2()
     fill_kategorie_quarantaene()
+    classify_cas_pilot(dry_run=False)

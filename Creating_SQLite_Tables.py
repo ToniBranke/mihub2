@@ -35,9 +35,10 @@ def createDatabase():
             autor_position          INTEGER NOT NULL,
             autor_gesamtzahl        INTEGER NOT NULL,
             autor_name              TEXT,
-            affiliation_raw          TEXT,
+            affiliation_raw         TEXT,
             affiliation_normalized  TEXT,
             kategorie               TEXT,
+            ror_zuordnung           TEXT,
             trust_ranking           INTEGER NOT NULL DEFAULT 0,
             pruefung_notwendig      BOOLEAN,
             match_methode           TEXT,
@@ -84,6 +85,16 @@ def createDatabase():
             status                  TEXT DEFAULT 'offen'    --offen / geprueft / verworfen´              
             );
     """)
+
+    spalten = {
+        zeile[1]
+        for zeile in cur.execute("PRAGMA table_info(autor_klassifikation)")
+    }
+    if "ror_zuordnung" not in spalten:
+        cur.execute(
+            "ALTER TABLE autor_klassifikation "
+            "ADD COLUMN ror_zuordnung TEXT"
+        )
 
     con.commit()
     con.close()
